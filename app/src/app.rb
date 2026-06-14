@@ -80,7 +80,7 @@ render = lambda do
   body =
     case page
     when 0
-      "Welcome (launch: #{launch})\nSwipe = page\nTap = action\nDouble-tap = exit"
+      "Welcome\nSwipe = page\nTap = action\nDouble-tap = exit"
     when 1
       "Time (JS.Date)\nnow #{time_str.call}\nelapsed #{secs}s (1/s = pump)"
     when 2
