@@ -20,6 +20,10 @@ WebAssembly 化した [`@picoruby/wasm-wasi`](https://www.npmjs.com/package/@pic
 ツアーです。**上下スワイプ**でページ移動、**タップ**でそのページの操作、
 **ダブルタップ**で終了します。
 
+![Storageページ — グラスの表示は576×288、黒地に緑](docs/storage-page.png)
+
+<sub>Storageページ（タップで+1・永続化）。グラス実寸の576×288で表示。</sub>
+
 | # | ページ | 試す内容 |
 |---|--------|----------|
 | 1 | Welcome | 起動元（launch source）／操作説明 |

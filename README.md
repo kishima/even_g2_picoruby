@@ -19,6 +19,10 @@ The sample is a paged tour that exercises **every feature the bridge exposes**,
 all driven from Ruby. Swipe **up/down** to change page, **tap** for the page's
 action, **double‑tap** to exit.
 
+![The Storage page — the on-glasses display is 576×288, green on black](docs/storage-page.png)
+
+<sub>The Storage page (tap to +1, persisted) rendered at the glasses' native 576×288.</sub>
+
 | # | Page | Shows |
 |---|------|-------|
 | 1 | Welcome | launch source; the controls |
