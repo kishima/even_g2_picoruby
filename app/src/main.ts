@@ -1,15 +1,10 @@
-// Minimal "PicoRuby on Even G2" example.
+// "PicoRuby on Even G2" — JS/TS shell.
 //
-// This file is the thin JS/TS shell. It:
-//   1. sets up the Even Hub page (a text area + an image area),
-//   2. exposes a small bridge `window.G2` that Ruby calls,
-//   3. loads PicoRuby.wasm and runs `app.rb`.
-//
-// Two non-obvious things are required to make PicoRuby cooperate with the
-// Even SDK inside the phone WebView (see README "How it works"):
-//   - Load picoruby.js "out of graph" (Vite forbids importing /public from src).
-//   - Drive the Ruby VM with a gentle requestAnimationFrame pump (the official
-//     loader's busy loop starves the SDK's tap/swipe events).
+// It (1) sets up the Even Hub page, (2) exposes a bridge `window.G2` that covers
+// most of the SDK so Ruby can use it, and (3) loads PicoRuby.wasm and runs
+// `app.rb`. Two tricks make PicoRuby coexist with the SDK in the WebView (see
+// README "How it works"): load picoruby.js out of Vite's module graph, and drive
+// the VM with a gentle requestAnimationFrame pump (not the official busy loop).
 
 import {
   waitForEvenAppBridge,
@@ -18,50 +13,144 @@ import {
   CreateStartUpPageContainer,
   TextContainerUpgrade,
   ImageRawDataUpdate,
+  RebuildPageContainer,
   OsEventTypeList,
+  ImuReportPace,
 } from '@evenrealities/even_hub_sdk'
-// The Ruby program, imported as a string at build time (Vite ?raw).
 import RUBY from './app.rb?raw'
 
 const bridge = await waitForEvenAppBridge()
 
-// Page layout: image on top (id 2), text on the bottom (id 1) — no overlap.
+// Full-screen text container (id 1). The image container (id 2) is added on
+// demand via imageMode() so it never overlaps the text pages.
 const text = new TextContainerProperty({
-  xPosition: 0, yPosition: 156, width: 576, height: 132,
+  xPosition: 0, yPosition: 0, width: 576, height: 288,
   borderWidth: 0, borderColor: 5, paddingLength: 6,
   containerID: 1, containerName: 'text',
   content: 'PicoRuby loading…', isEventCapture: 1,
 })
-const image = new ImageContainerProperty({
-  xPosition: 144, yPosition: 12, width: 288, height: 132,
+const imgContainer = new ImageContainerProperty({
+  xPosition: 144, yPosition: 84, width: 288, height: 120,
   containerID: 2, containerName: 'img',
 })
 const created = await bridge.createStartUpPageContainer(
-  new CreateStartUpPageContainer({ containerTotalNum: 2, textObject: [text], imageObject: [image] }),
+  new CreateStartUpPageContainer({ containerTotalNum: 1, textObject: [text] }),
 )
 if (created !== 0) console.error('createStartUpPageContainer failed:', created)
 
-// ── Bridge that Ruby calls as JS.global[:G2] ────────────────────────────────
-// Method names must NOT collide with Ruby/JS built-ins (e.g. `load`, `exit`,
-// `fetch`) or they bypass method_missing. Async ones return Promises — Ruby
-// must `.await` them inside a Task (the synchronous onEvent callback can't).
+// GPS (works on installed Beta/Public builds; not over QR sideload).
+let location: { lat: number; lon: number } | null = null
+if ('geolocation' in navigator) {
+  const opts: PositionOptions = { enableHighAccuracy: false, timeout: 20000, maximumAge: 60000 }
+  const onPos = (p: GeolocationPosition) => {
+    location = { lat: p.coords.latitude, lon: p.coords.longitude }
+  }
+  navigator.geolocation.getCurrentPosition(onPos, () => {}, opts)
+  navigator.geolocation.watchPosition(onPos, () => {}, opts)
+}
+
+// launch source (fires once at startup)
+let launchSrc = ''
+bridge.onLaunchSource(s => {
+  launchSrc = String(s)
+})
+
+// Ruby-registered callbacks (filled in by g2.onEvent / onImu / onAudio / onStatus)
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyFn = (...a: any[]) => any
 let tapCb: AnyFn | null = null
+let imuCb: AnyFn | null = null
+let audioCb: ((bytes: number) => void) | null = null
+let statusCb: AnyFn | null = null
 
+bridge.onDeviceStatusChanged(status => {
+  statusCb?.(status)
+})
+
+// canvas -> PNG bytes (the SDK decodes + greyscales)
+async function canvasPng(
+  draw: (ctx: CanvasRenderingContext2D, w: number, h: number) => void,
+  w = 288,
+  h = 120,
+): Promise<number[]> {
+  const c = document.createElement('canvas')
+  c.width = w
+  c.height = h
+  const ctx = c.getContext('2d')
+  if (!ctx) return []
+  draw(ctx, w, h)
+  const blob = await new Promise<Blob | null>(res => c.toBlob(res, 'image/png'))
+  if (!blob) return []
+  return Array.from(new Uint8Array(await blob.arrayBuffer()))
+}
+
+// ── Bridge for Ruby (JS.global[:G2]) ────────────────────────────────────────
+// Names must avoid Ruby/JS::Object built-ins (load/exit/call/fetch/send) or they
+// bypass method_missing. Async methods return Promises — Ruby uses `.await` in a Task.
 const G2 = {
-  // draw text into the bottom text container
+  // display + input
   setText: (s: unknown) =>
     bridge
       .textContainerUpgrade(new TextContainerUpgrade({ containerID: 1, containerName: 'text', content: String(s) }))
       .catch(e => console.error(e)),
-  // register the tap/swipe handler. Ruby: g2.onEvent { |type| ... }  (type: "tap"/"up"/"down")
   onEvent: (cb: AnyFn) => {
     tapCb = cb
   },
-  // localStorage persistence (survives restarts). Promise<boolean> / Promise<string>.
+  // persistence (localStorage; survives restart). `read`, not `load` (Kernel#load).
   store: (k: unknown, v: unknown) => bridge.setLocalStorage(String(k), String(v)),
   read: (k: unknown) => bridge.getLocalStorage(String(k)),
+  // info
+  device: () => bridge.getDeviceInfo(),
+  user: () => bridge.getUserInfo(),
+  location: () => location,
+  launchSource: () => launchSrc,
+  // motion
+  imu: (on: unknown) => bridge.imuControl(!!on, ImuReportPace.P300),
+  onImu: (cb: AnyFn) => {
+    imuCb = cb
+  },
+  // microphone (needs g2-microphone permission)
+  mic: (on: unknown) => bridge.audioControl(!!on),
+  onAudio: (cb: (bytes: number) => void) => {
+    audioCb = cb
+  },
+  // device status changes (battery/wearing/charging/connect)
+  onStatus: (cb: AnyFn) => {
+    statusCb = cb
+  },
+  // exit + low-level escape hatch
+  quit: () => bridge.shutDownPageContainer(1),
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  native: (method: unknown, params: unknown) => (bridge as any).callEvenApp(String(method), params),
+  // images: rebuild the page to add/remove the image container (so it never
+  // occludes text pages), then draw into it.
+  imageMode: (on: unknown) =>
+    on
+      ? bridge.rebuildPageContainer(
+          new RebuildPageContainer({ containerTotalNum: 2, textObject: [text], imageObject: [imgContainer] }),
+        )
+      : bridge.rebuildPageContainer(new RebuildPageContainer({ containerTotalNum: 1, textObject: [text] })),
+  image: (bytes: unknown) =>
+    bridge.updateImageRawData(
+      new ImageRawDataUpdate({ containerID: 2, containerName: 'img', imageData: bytes as number[] }),
+    ),
+  imageTest: async () => {
+    const png = await canvasPng((ctx, w, h) => {
+      ctx.fillStyle = '#666'
+      ctx.fillRect(0, 0, w, h)
+      ctx.strokeStyle = '#fff'
+      ctx.lineWidth = 6
+      ctx.strokeRect(3, 3, w - 6, h - 6)
+      ctx.fillStyle = '#fff'
+      ctx.font = 'bold 44px sans-serif'
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.fillText('Ruby G2', w / 2, h / 2)
+    })
+    return bridge.updateImageRawData(
+      new ImageRawDataUpdate({ containerID: 2, containerName: 'img', imageData: png }),
+    )
+  },
   // make an offscreen canvas; Ruby draws on it with the real Canvas 2D API
   canvas: (w: unknown, h: unknown) => {
     const c = document.createElement('canvas')
@@ -69,7 +158,6 @@ const G2 = {
     c.height = Number(h)
     return c
   },
-  // encode a canvas to PNG and show it in the image container
   show: async (canvas: unknown) => {
     const c = canvas as HTMLCanvasElement
     const blob = await new Promise<Blob | null>(res => c.toBlob(res, 'image/png'))
@@ -82,35 +170,50 @@ const G2 = {
 }
 ;(window as unknown as { G2: typeof G2 }).G2 = G2
 
-// Input routing. tap/swipe → Ruby; double-tap → exit (kept local so the user can
-// always quit even if the Ruby side hangs). CLICK_EVENT === 0 and protobuf drops
-// zero-value fields, so coalesce with ?? 0 only when sysEvent exists.
-bridge.onEvenHubEvent((event: { sysEvent?: { eventType?: number }; textEvent?: { eventType?: number } }) => {
-  const sys = event.sysEvent
-  const sysType = sys != null ? (sys.eventType ?? 0) : null
-  const textType = event.textEvent?.eventType ?? null
-  if (sysType === OsEventTypeList.DOUBLE_CLICK_EVENT || textType === OsEventTypeList.DOUBLE_CLICK_EVENT) {
-    bridge.shutDownPageContainer(1)
-    return
-  }
-  if (sysType === OsEventTypeList.CLICK_EVENT) {
-    tapCb?.('tap')
-    return
-  }
-  if (textType === OsEventTypeList.SCROLL_TOP_EVENT) {
-    tapCb?.('up')
-    return
-  }
-  if (textType === OsEventTypeList.SCROLL_BOTTOM_EVENT) {
-    tapCb?.('down')
-  }
-})
+// Event routing. CLICK_EVENT === 0 and protobuf drops zero-value fields, so
+// coalesce eventType with ?? 0 only when sysEvent exists. Double-tap exits.
+bridge.onEvenHubEvent(
+  (event: {
+    sysEvent?: { eventType?: number; imuData?: { x?: number; y?: number; z?: number } }
+    textEvent?: { eventType?: number }
+    audioEvent?: { audioPcm?: Uint8Array }
+  }) => {
+    const sys = event.sysEvent
+    const sysType = sys != null ? (sys.eventType ?? 0) : null
+    const textType = event.textEvent?.eventType ?? null
+
+    if (sys?.imuData && sysType === OsEventTypeList.IMU_DATA_REPORT) {
+      const d = sys.imuData
+      imuCb?.(d.x ?? 0, d.y ?? 0, d.z ?? 0)
+      return
+    }
+    const pcm = event.audioEvent?.audioPcm
+    if (pcm) {
+      audioCb?.(pcm.length)
+      return
+    }
+    if (sysType === OsEventTypeList.DOUBLE_CLICK_EVENT || textType === OsEventTypeList.DOUBLE_CLICK_EVENT) {
+      bridge.shutDownPageContainer(1)
+      return
+    }
+    if (sysType === OsEventTypeList.CLICK_EVENT) {
+      tapCb?.('tap')
+      return
+    }
+    if (textType === OsEventTypeList.SCROLL_TOP_EVENT) {
+      tapCb?.('up')
+      return
+    }
+    if (textType === OsEventTypeList.SCROLL_BOTTOM_EVENT) {
+      tapCb?.('down')
+    }
+  },
+)
 
 // ── Load PicoRuby.wasm and run app.rb ───────────────────────────────────────
 async function startPicoRuby(code: string) {
-  // (1) Load picoruby.js "out of Vite's module graph". Vite dev refuses to let
-  //     src/ import a /public file ("can only be referenced via HTML tags"), so
-  //     inject a module <script> that dynamically imports it and hands it back.
+  // (1) Load picoruby.js out of Vite's module graph (Vite dev forbids importing
+  //     /public from src). Inject a module <script> that imports it for us.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const createModule: any = await new Promise((resolve, reject) => {
     ;(window as unknown as { __pr?: (m: unknown) => void }).__pr = resolve
@@ -125,25 +228,22 @@ async function startPicoRuby(code: string) {
   mod.ccall('picorb_init', 'number', [], [])
   mod.ccall('picorb_create_task', 'number', ['string'], [code])
 
-  // (2) Adaptive requestAnimationFrame pump.
-  //   - The official init.iife.js drives the VM with a setTimeout(0) busy loop
-  //     that hogs the main thread, so the Even SDK's tap/swipe events never run.
-  //   - Here we run a little each animation frame, then yield. We also break out
-  //     early when the VM is idle so we don't burn CPU/battery while waiting.
-  const TICK = 4 // MRB_TICK_UNIT
-  const BUSY_CAP_MS = 12 // max ms/frame when busy (keep < ~16ms so the SDK breathes)
+  // (2) Adaptive requestAnimationFrame pump: run a little each frame then yield;
+  //     break out early when idle so it costs ~0 while waiting.
+  const TICK = 4
+  const BUSY_CAP_MS = 12
   const BATCH = 32
   const IDLE_BATCH_MS = 0.3
-  let last = performance.now()
+  let lastTick = performance.now()
   const frame = () => {
     const now = performance.now()
     let c = 0
-    while (now - last >= TICK && c < 10) {
+    while (now - lastTick >= TICK && c < 10) {
       mod._mrb_tick_wasm()
-      last += TICK
+      lastTick += TICK
       c++
     }
-    if (now - last >= TICK) last = now
+    if (now - lastTick >= TICK) lastTick = now
     const start = performance.now()
     while (performance.now() - start < BUSY_CAP_MS) {
       const t = performance.now()
@@ -155,7 +255,7 @@ async function startPicoRuby(code: string) {
         }
       }
       if (err) break
-      if (performance.now() - t < IDLE_BATCH_MS) break // idle → yield
+      if (performance.now() - t < IDLE_BATCH_MS) break
     }
     requestAnimationFrame(frame)
   }
@@ -167,7 +267,6 @@ startPicoRuby(RUBY).catch(e => {
   G2.setText('PicoRuby failed:\n' + msg.slice(0, 120))
 })
 
-// Companion (phone) preview — the real UI is on the glasses.
 const appEl = document.querySelector<HTMLDivElement>('#app')
 if (appEl) {
   appEl.innerHTML =
