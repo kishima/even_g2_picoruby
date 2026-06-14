@@ -1,0 +1,26 @@
+{
+  "name": "even-g2-picoruby",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "copy": "node copy-picoruby.mjs",
+    "predev": "npm run copy",
+    "dev": "vite",
+    "prebuild": "npm run copy",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "pack": "evenhub pack app.json dist -o picoruby-g2.ehpk",
+    "simulate": "evenhub-simulator http://localhost:5173"
+  },
+  "dependencies": {
+    "@evenrealities/even_hub_sdk": "^0.0.10",
+    "@picoruby/wasm-wasi": "4.0.0"
+  },
+  "devDependencies": {
+    "@evenrealities/evenhub-cli": "^0.1.12",
+    "@evenrealities/evenhub-simulator": "^0.7.2",
+    "typescript": "^5.7.0",
+    "vite": "^5.4.0"
+  }
+}
